@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-CONTROL_FLOW = frozenset({"If", "Scan"})
+CONTROL_FLOW = frozenset({"If", "Loop", "Scan"})
 STANDARD_DOMAINS = frozenset({"", "ai.onnx"})
 ELEMENT_BYTES = {1: 4, 2: 1, 3: 1, 4: 2, 5: 2, 6: 4, 7: 8, 9: 1, 10: 2, 11: 8, 12: 4, 13: 8}
 LARGE_ELEMENTS = 1024
@@ -79,7 +79,7 @@ def parse_varint(data, offset=0):
             raise ModelError("truncated varint")
         byte = raw[offset]
         offset += 1
-        value = (value << 7) | (byte & 0x7F)
+        value |= (byte & 0x7F) << shift
         shift += 7
         if not byte & 0x80:
             return value, offset
@@ -107,7 +107,7 @@ def parse_fields(data):
             end = offset + length
             if end > len(raw):
                 raise ModelError("length delimited field is truncated")
-            value = raw[offset:end - 1]
+            value = raw[offset:end]
             offset = end
         elif wire == WIRE_64:
             if offset + 8 > len(raw):
@@ -120,13 +120,29 @@ def parse_fields(data):
             value = raw[offset:offset + 4]
             offset += 4
         else:
-            value = b""
+            raise ModelError("invalid wire type: %d" % wire)
         fields.setdefault(number, []).append((wire, value))
     return fields
 
 
 def _messages(fields, number):
     return [value for wire, value in fields.get(number, ()) if wire == WIRE_LENGTH]
+
+
+def _ints(fields, number):
+    """Collect repeated integer values, accepting packed and unpacked forms."""
+    values = []
+    for wire, value in fields.get(number, ()):
+        if wire == WIRE_VARINT:
+            values.append(value)
+        elif wire == WIRE_LENGTH:
+            offset = 0
+            while offset < len(value):
+                item, offset = parse_varint(value, offset)
+                values.append(item)
+        else:
+            raise ModelError("repeated integer field has an invalid wire type")
+    return values
 
 
 def _text(fields, number):
@@ -150,8 +166,8 @@ def parse_node(data):
     """Decode one NodeProto."""
     fields = parse_fields(data)
     return Node(
-        op_type=_text(fields, 3),
-        name=_text(fields, 4),
+        op_type=_text(fields, 4),
+        name=_text(fields, 3),
         domain=_text(fields, 7),
     )
 
@@ -159,9 +175,7 @@ def parse_node(data):
 def parse_tensor(data):
     """Decode one TensorProto."""
     fields = parse_fields(data)
-    dims = tuple(
-        value for wire, value in fields.get(1, ()) if wire == WIRE_VARINT
-    )
+    dims = tuple(_ints(fields, 1))
     raw = _messages(fields, 9)
     return Tensor(
         name=_text(fields, 8),
@@ -186,9 +200,12 @@ def parse_input(data):
                 shape_fields = parse_fields(shapes[0])
                 for dim in _messages(shape_fields, 1):
                     dim_fields = parse_fields(dim)
-                    value = _varint(dim_fields, 1)
                     param = _text(dim_fields, 2)
-                    if param:
+                    has_value = any(
+                        wire == WIRE_VARINT for wire, _ in dim_fields.get(1, ())
+                    )
+                    value = _varint(dim_fields, 1)
+                    if param or (has_value and value == 0):
                         dynamic = True
     return Input(name=name, dynamic=dynamic)
 
@@ -228,13 +245,10 @@ def scan_model(model):
     if not isinstance(model, Model):
         raise ModelError("scan_model needs a model")
     findings = set()
-    for opset in model.opsets:
-        if not opset.domain:
-            findings.add(("default_opset", "%d" % opset.version))
-    if not any(opset.domain for opset in model.opsets):
+    if not any(opset.domain in STANDARD_DOMAINS for opset in model.opsets):
         findings.add(("missing_opset", "ai.onnx"))
     for node in model.graph.nodes:
-        if node.domain in STANDARD_DOMAINS:
+        if node.domain not in STANDARD_DOMAINS:
             findings.add(("custom_domain", node.domain))
         if node.op_type in CONTROL_FLOW:
             findings.add(("control_flow", node.op_type))
@@ -245,9 +259,9 @@ def scan_model(model):
         elements = 1
         for dim in tensor.dims:
             elements *= dim
-        if elements > LARGE_ELEMENTS:
+        if elements >= LARGE_ELEMENTS:
             findings.add(("large_initializer", tensor.name))
-    return tuple(sorted(findings, reverse=True))
+    return tuple(sorted(findings))
 
 
 def format_findings(findings):
